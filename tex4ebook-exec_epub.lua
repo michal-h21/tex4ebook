@@ -6,6 +6,7 @@ local log = logging.new("exec_epub")
 --local ebookutils = require("ebookutils")
 local ebookutils = require "mkutils"
 local dom = require("luaxml-domobject")
+local xml = require("luaxml-mod-xml")
 local outputdir_name="OEBPS"
 local metadir_name = "META-INF"
 local mimetype_name="mimetype"
@@ -437,13 +438,80 @@ local function fix_ncx_toc_levels(dom)
   return dom
 end
 
+local function encode_spaces(uri)
+  return (uri:gsub(" ", "%%20"))
+end
+
+local function is_local_uri(uri)
+  return not (uri:match("^%a[%w+.-]*:") or uri:match("^//"))
+end
+
+local function is_packaged_path(href)
+  return not (href:match("^/") or href:find("\\", 1, true)
+    or ("/" .. href .. "/"):find("/../", 1, true))
+end
+
+local function clean_image_sources(content)
+  local parts, pos = {}, 1
+  local parser = xml.xmlParser({
+    starttag = function(_, tag, attrs, first, last)
+      local src = attrs and attrs.src
+      if tag == "img" and src and src:find(" ", 1, true) and is_local_uri(src) then
+        local element = content:sub(first, last)
+        local updated = element:gsub("([%w_.:-]+)(%s*=%s*)(['\"])(.-)%3",
+          function(name, equals, quote, value)
+            if name == "src" then value = encode_spaces(value) end
+            return name .. equals .. quote .. value .. quote
+          end)
+        parts[#parts+1] = content:sub(pos, first - 1)
+        parts[#parts+1] = updated
+        pos = last + 1
+      end
+    end,
+    endtag = function() end,
+  })
+  parser:parse(content)
+  parts[#parts+1] = content:sub(pos)
+  return table.concat(parts)
+end
+
 function clean_xml_files()
   local opf_file = outputdir .. "/content.opf"
+  local documents, images_changed = {}, false
   update_file(opf_file, function(content)
     -- remove wrong elements from the OPF file
     -- open opf file and create LuaXML DOM
     -- the second argument to dom.parse is needed to avoid parsing issues due to the <meta> element.
     local opf_dom = dom.parse(content, {})
+    local items = opf_dom:query_selector("manifest item")
+    local ids = {}
+    for _, item in ipairs(items) do
+      local id = item:get_attribute("id")
+      if id then ids[id] = true end
+    end
+    for _, item in ipairs(items) do
+      local kind = item:get_attribute("media-type") or ""
+      local href = item:get_attribute("href")
+      if href and is_local_uri(href) then
+        if kind:match("^image/") and href:find(" ", 1, true) then
+          images_changed = true
+          item:set_attribute("href", encode_spaces(href))
+          local id = item:get_attribute("id")
+          if id and id:find(" ", 1, true) then
+            local stem = id:gsub(" ", "_")
+            local new_id, suffix = stem, 1
+            while ids[new_id] do
+              new_id = stem .. "_" .. suffix
+              suffix = suffix + 1
+            end
+            ids[new_id] = true
+            item:set_attribute("id", new_id)
+          end
+        elseif kind == "application/xhtml+xml" and is_packaged_path(href) then
+          documents[#documents+1] = outputdir .. "/" .. href
+        end
+      end
+    end
     -- remove child elements from elements that don't allow them
     for _, el in ipairs(opf_dom:query_selector("dc|title, dc|creator")) do
       -- get text content
@@ -453,6 +521,13 @@ function clean_xml_files()
     end
     return opf_dom:serialize()
   end)
+  if images_changed then
+    for _, filename in ipairs(documents) do
+      if ebookutils.file_exists(filename) then
+        update_file(filename, clean_image_sources)
+      end
+    end
+  end
   local ncxfilename = outputdir .. "/" .. outputfilename .. ".ncx"
   update_file(ncxfilename, function(content)
     -- remove spurious spaces at the beginning
