@@ -6,6 +6,7 @@ local log = logging.new("exec_epub")
 --local ebookutils = require("ebookutils")
 local ebookutils = require "mkutils"
 local dom = require("luaxml-domobject")
+local xml = require("luaxml-mod-xml")
 local outputdir_name="OEBPS"
 local metadir_name = "META-INF"
 local mimetype_name="mimetype"
@@ -369,7 +370,7 @@ local function update_file(filename, fn)
   local f = io.open(filename, "r")
   local content = f:read("*all")
   f:close()
-  local newcontent = fn(content)
+  local newcontent = fn(content, filename)
   local f = io.open(filename, "w")
   f:write(newcontent)
   f:close()
@@ -437,22 +438,177 @@ local function fix_ncx_toc_levels(dom)
   return dom
 end
 
+local function encode_spaces(uri)
+  return (uri:gsub(" ", "%%20"))
+end
+
+local function is_local_uri(uri)
+  return not (uri:match("^%a[%w+.-]*:") or uri:match("^//"))
+end
+
+local function is_packaged_path(href)
+  return not (href:match("^/") or href:find("\\", 1, true)
+    or ("/" .. href .. "/"):find("/../", 1, true))
+end
+
+local function replace_spaces(path)
+  -- the parentheses drop the second return value of gsub
+  return (path:gsub(" ", "_"))
+end
+
+local function decode_spaces(uri)
+  return (uri:gsub("%%20", " "))
+end
+
+-- Find a new name without spaces which is not used by any other file.
+-- taken contains lowercased names, because names which differ only in case
+-- cause problems in EPUB and on some filesystems.
+local function unique_name(path, taken)
+  local clean = replace_spaces(path)
+  local stem, ext = clean:match("^(.*)(%.[^./]*)$")
+  if not stem then stem, ext = clean, "" end
+  local candidate, suffix = clean, 1
+  while taken[candidate:lower()] or ebookutils.file_exists(outputdir .. "/" .. candidate) do
+    candidate = stem .. "_" .. suffix .. ext
+    suffix = suffix + 1
+  end
+  taken[candidate:lower()] = true
+  return candidate
+end
+
+-- Rename an image inside outputdir. Returns true on success.
+local function rename_image(old_name, new_name)
+  -- create missing directories, mkdir fails harmlessly for existing ones
+  local dir = outputdir
+  for part in new_name:gmatch("([^/]+)/") do
+    dir = dir .. "/" .. part
+    lfs.mkdir(dir)
+  end
+  local ok, err = os.rename(outputdir .. "/" .. old_name, outputdir .. "/" .. new_name)
+  if not ok then
+    log:warning("Cannot rename image " .. old_name .. ": " .. tostring(err))
+  end
+  return ok
+end
+
+-- Update src attributes of the renamed images in one XHTML document.
+-- renames maps old image names to new ones, both relative to outputdir.
+-- Returns the original content if parsing fails.
+local function clean_image_sources(content, filename, renames)
+  local parts, pos = {}, 1
+  -- directory of the document relative to outputdir, image paths start there
+  local docdir = filename:sub(#outputdir + 2):match("^(.*/)") or ""
+
+  local parser = xml.xmlParser({
+    starttag = function(_, tag, attrs, first, last)
+      local src = attrs and attrs.src
+      if tag ~= "img" or not src or not is_local_uri(src) then return end
+
+      local path = decode_spaces(src):gsub("^%./", "")
+      local new_name = renames[docdir .. path]
+      if not new_name then return end
+
+      -- keep the directory as written in src, use the new file name
+      local dir = path:match("^(.*/)") or ""
+      local new_src = replace_spaces(dir) .. new_name:match("([^/]+)$")
+
+      -- replace the value of src, keep other attributes unchanged
+      local element = content:sub(first, last)
+      local updated = element:gsub("([%w_.:-]+)(%s*=%s*)(['\"])(.-)%3",
+        function(name, equals, quote, value)
+          if name == "src" then value = new_src end
+          return name .. equals .. quote .. value .. quote
+        end)
+
+      parts[#parts+1] = content:sub(pos, first - 1)
+      parts[#parts+1] = updated
+      pos = last + 1
+    end,
+    endtag = function() end,
+  })
+
+  -- don't abort the whole run on invalid XML
+  local ok, err = pcall(parser.parse, parser, content)
+  if not ok then
+    log:warning("Cannot parse XML file " .. filename .. ": " .. tostring(err))
+    return content
+  end
+
+  parts[#parts+1] = content:sub(pos)
+  return table.concat(parts)
+end
+
+
 function clean_xml_files()
   local opf_file = outputdir .. "/content.opf"
+  local documents, renames = {}, {}
   update_file(opf_file, function(content)
     -- remove wrong elements from the OPF file
     -- open opf file and create LuaXML DOM
     -- the second argument to dom.parse is needed to avoid parsing issues due to the <meta> element.
     local opf_dom = dom.parse(content, {})
+    local items = opf_dom:query_selector("manifest item")
+    local ids, taken = {}, {}
+    -- collect used ids and file names, to prevent duplicates
+    for _, item in ipairs(items) do
+      local id = item:get_attribute("id")
+      if id then ids[id] = true end
+      local href = item:get_attribute("href")
+      if href then taken[href:lower()] = true end
+    end
+    for _, item in ipairs(items) do
+      local kind = item:get_attribute("media-type") or ""
+      local href = item:get_attribute("href")
+      if href and is_local_uri(href) and is_packaged_path(href) then
+        local name = decode_spaces(href)
+        if kind:match("^image/") and name:find(" ", 1, true) then
+          local new_name = renames[name]
+          if not new_name then
+            new_name = unique_name(name, taken)
+            if rename_image(name, new_name) then
+              renames[name] = new_name
+            else
+              new_name = nil
+            end
+          end
+          if new_name then
+            item:set_attribute("href", new_name)
+            local id = item:get_attribute("id")
+            if id and id:find(" ", 1, true) then
+              local stem = id:gsub(" ", "_")
+              local new_id, suffix = stem, 1
+              while ids[new_id] do
+                new_id = stem .. "_" .. suffix
+                suffix = suffix + 1
+              end
+              ids[new_id] = true
+              item:set_attribute("id", new_id)
+            end
+          end
+        elseif kind == "application/xhtml+xml" then
+          documents[#documents+1] = outputdir .. "/" .. href
+        end
+      end
+    end
     -- remove child elements from elements that don't allow them
     for _, el in ipairs(opf_dom:query_selector("dc|title, dc|creator")) do
-      -- get text content
       local text = el:get_text()
-      -- replace element text with a new text node containing original text
       el._children = {el:create_text_node(text)}
     end
     return opf_dom:serialize()
   end)
+
+  -- update references only if some image has been renamed
+  if next(renames) then
+    for _, filename in ipairs(documents) do
+      if ebookutils.file_exists(filename) then
+        update_file(filename, function(content)
+          return clean_image_sources(content, filename, renames)
+        end)
+      end
+    end
+  end
+
   local ncxfilename = outputdir .. "/" .. outputfilename .. ".ncx"
   update_file(ncxfilename, function(content)
     -- remove spurious spaces at the beginning
@@ -462,7 +618,6 @@ function clean_xml_files()
     -- remove child elements from <text> element
     for _, el in ipairs(ncx_dom:query_selector("text")) do
       local text = el:get_text()
-      -- replace element text with a new text node containing original text
       el._children = {el:create_text_node(text)}
     end
     for _, el in ipairs(ncx_dom:query_selector("navPoint")) do
@@ -473,7 +628,6 @@ function clean_xml_files()
     end
     return ncx_dom:serialize()
   end)
-
 end
 
 function finalize()
