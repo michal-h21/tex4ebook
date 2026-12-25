@@ -1,5 +1,11 @@
 # Changes
 
+- 2026/12/25 
+
+  - sanitize image filenames containing spaces.
+    https://github.com/michal-h21/tex4ebook/issues/133
+    https://github.com/michal-h21/tex4ebook/pull/149
+
 - 2026/11/24 
 
   - use actual sections and chapters used in the document in the generic TOC in Epub 3
